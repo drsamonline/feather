@@ -4,6 +4,12 @@
 
 # Feather
 
+<!-- visual:start -->
+<p align="center">
+  <img src="assets/readme/card.svg" alt="feather — A read-only document viewer that opens before you blink — small, portable, cross-platform, summoned by a keystroke." width="100%">
+</p>
+<!-- visual:end -->
+
 <p align="center">
   <img src="docs/assets/badge-tests.svg" alt="tests">
   <img src="docs/assets/badge-build.svg" alt="build">
@@ -230,7 +236,6 @@ rather than a dependency swap, and it is not in this milestone.
 
 What is released, what is next, and what each thing is waiting on:
 [ROADMAP.md](ROADMAP.md).
-
 
 ## Support
 
