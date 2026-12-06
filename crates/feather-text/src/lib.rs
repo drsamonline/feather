@@ -26,6 +26,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use harfrust::{Buffer, Direction, Font as ShapingFont, ShapeOptions, ShaperFont};
+use skrifa::bitmap::{BitmapData, Origin};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -72,8 +73,15 @@ struct GlyphImage {
     y: i32,
     width: u32,
     height: u32,
-    /// 8-bit coverage, `width * height` bytes, row-major.
+    /// 8-bit coverage, `width * height` bytes, row-major. Empty for colour
+    /// (bitmap) glyphs, which carry their pixels in `rgba` instead.
     coverage: Vec<u8>,
+    /// Colour pixels for bitmap (emoji) glyphs, `width * height` entries in
+    /// `0xAARRGGBB` order, row-major. Empty for outline and mask glyphs.
+    rgba: Vec<u32>,
+    /// Whether `rgba` is stored pre-multiplied (CBDT BGRA strikes are;
+    /// decoded PNGs are not). Ignored when `rgba` is empty.
+    premul: bool,
 }
 
 impl TextRenderer {
@@ -270,10 +278,13 @@ impl TextRenderer {
         for run in &runs {
             for (seg, idx) in self.segment_faces(run.text, &faces) {
                 let f = faces[idx];
-                let (glyphs, advance) = f.shape_run(&Run {
-                    text: seg,
-                    rtl: run.rtl,
-                }, px);
+                let (glyphs, advance) = f.shape_run(
+                    &Run {
+                        text: seg,
+                        rtl: run.rtl,
+                    },
+                    px,
+                );
                 for g in &glyphs {
                     let image = f.glyph(g.glyph, px);
                     if image.width == 0 || image.height == 0 {
@@ -281,18 +292,35 @@ impl TextRenderer {
                     }
                     let gx = pen + g.x + image.x as f32;
                     let gy = baseline - g.y - image.y as f32;
-                    blit_alpha(
-                        buf,
-                        dst_w,
-                        dst_h,
-                        gx.round() as i32,
-                        gy.round() as i32,
-                        image.width as usize,
-                        image.height as usize,
-                        &image.coverage,
-                        colour,
-                        clip,
-                    );
+                    let ix = gx.round() as i32;
+                    let iy = gy.round() as i32;
+                    if !image.rgba.is_empty() {
+                        blit_color(
+                            buf,
+                            dst_w,
+                            dst_h,
+                            ix,
+                            iy,
+                            image.width as usize,
+                            image.height as usize,
+                            &image.rgba,
+                            image.premul,
+                            clip,
+                        );
+                    } else {
+                        blit_alpha(
+                            buf,
+                            dst_w,
+                            dst_h,
+                            ix,
+                            iy,
+                            image.width as usize,
+                            image.height as usize,
+                            &image.coverage,
+                            colour,
+                            clip,
+                        );
+                    }
                 }
                 pen += advance;
             }
@@ -340,30 +368,38 @@ impl TextRenderer {
                     }
                     let gx = pen + g.x + image.x as f32;
                     let gy = baseline - g.y - image.y as f32;
-                    blit_alpha(
-                        buf,
-                        dst_w,
-                        dst_h,
-                        gx.round() as i32,
-                        gy.round() as i32,
-                        image.width as usize,
-                        image.height as usize,
-                        &image.coverage,
-                        colour,
-                        clip,
-                    );
-                    blit_alpha(
-                        buf,
-                        dst_w,
-                        dst_h,
-                        (gx + 0.6).round() as i32,
-                        gy.round() as i32,
-                        image.width as usize,
-                        image.height as usize,
-                        &image.coverage,
-                        colour,
-                        clip,
-                    );
+                    let is_color = !image.rgba.is_empty();
+                    for dx in [0.0f32, 0.6f32] {
+                        let ix = (gx + dx).round() as i32;
+                        let iy = gy.round() as i32;
+                        if is_color {
+                            blit_color(
+                                buf,
+                                dst_w,
+                                dst_h,
+                                ix,
+                                iy,
+                                image.width as usize,
+                                image.height as usize,
+                                &image.rgba,
+                                image.premul,
+                                clip,
+                            );
+                        } else {
+                            blit_alpha(
+                                buf,
+                                dst_w,
+                                dst_h,
+                                ix,
+                                iy,
+                                image.width as usize,
+                                image.height as usize,
+                                &image.coverage,
+                                colour,
+                                clip,
+                            );
+                        }
+                    }
                 }
                 pen += advance;
             }
@@ -460,27 +496,160 @@ impl Face {
             return GlyphImage::default();
         };
         let outlines = font.outline_glyphs();
-        let Some(outline) = outlines.get(glyph) else {
-            return GlyphImage::default();
-        };
-
-        // Hint when the font carries instructions for this size: stems land
-        // on pixel boundaries instead of straddling them, which is the whole
-        // point of hinting. Fall back to the unhinted outline if the face
-        // has no instructions or the hinter refuses (a malformed table).
-        let mut path = Path::default();
-        let hinted = HintingInstance::new(&outlines, Size::new(px), LocationRef::default(), HintingOptions::default())
+        if let Some(outline) = outlines.get(glyph) {
+            // Hint when the font carries instructions for this size: stems land
+            // on pixel boundaries instead of straddling them, which is the whole
+            // point of hinting. Fall back to the unhinted outline if the face
+            // has no instructions or the hinter refuses (a malformed table).
+            let mut path = Path::default();
+            let hinted = HintingInstance::new(
+                &outlines,
+                Size::new(px),
+                LocationRef::default(),
+                HintingOptions::default(),
+            )
             .ok();
-        let draw_result = match &hinted {
-            Some(instance) => outline.draw(DrawSettings::hinted(instance, false), &mut path),
-            None => outline.draw(DrawSettings::unhinted(Size::new(px), LocationRef::default()), &mut path),
-        };
-        if draw_result.is_err() {
-            return GlyphImage::default();
+            let draw_result = match &hinted {
+                Some(instance) => outline.draw(DrawSettings::hinted(instance, false), &mut path),
+                None => outline.draw(
+                    DrawSettings::unhinted(Size::new(px), LocationRef::default()),
+                    &mut path,
+                ),
+            };
+            if draw_result.is_ok() {
+                let image = path.fill();
+                if image.width != 0 && image.height != 0 {
+                    return image;
+                }
+            }
         }
-        path.fill()
+
+        // No outline (or an empty one): this is usually an emoji or another
+        // bitmap glyph. Fall back to the font's embedded bitmap strikes and
+        // blit their decoded pixels instead of drawing nothing.
+        self.rasterise_bitmap(&font, glyph, px)
     }
 
+    fn rasterise_bitmap(&self, font: &FontRef<'_>, glyph: GlyphId, px: f32) -> GlyphImage {
+        let strikes = font.bitmap_strikes();
+        let Some(bg) = strikes.glyph_for_size(Size::new(px), glyph) else {
+            return GlyphImage::default();
+        };
+
+        let upem = self.upem;
+        let ppem_x = bg.ppem_x;
+        let ppem_y = bg.ppem_y;
+        if ppem_x <= 0.0 || ppem_y <= 0.0 {
+            return GlyphImage::default();
+        }
+        let sx = px / ppem_x;
+        let sy = px / ppem_y;
+
+        // Decode the strike's native pixels first, tracking their real size
+        // (a PNG may disagree with the strike's declared dimensions).
+        let native_w: u32;
+        let native_h: u32;
+        let mut color_pixels: Vec<u32> = Vec::new();
+        let mut mask_pixels: Vec<u8> = Vec::new();
+        let mut premul = false;
+        let is_color;
+
+        match &bg.data {
+            BitmapData::Bgra(data) => {
+                native_w = bg.width;
+                native_h = bg.height;
+                if native_w == 0 || native_h == 0 {
+                    return GlyphImage::default();
+                }
+                let n = (native_w * native_h) as usize;
+                if data.len() < n * 4 {
+                    return GlyphImage::default();
+                }
+                color_pixels = vec![0u32; n];
+                for i in 0..n {
+                    let b = data[i * 4] as u32;
+                    let g = data[i * 4 + 1] as u32;
+                    let r = data[i * 4 + 2] as u32;
+                    let a = data[i * 4 + 3] as u32;
+                    color_pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+                premul = true;
+                is_color = true;
+            }
+            BitmapData::Png(data) => {
+                let Ok(img) = image::load_from_memory(data) else {
+                    return GlyphImage::default();
+                };
+                let rgba = img.to_rgba8();
+                native_w = rgba.width();
+                native_h = rgba.height();
+                if native_w == 0 || native_h == 0 {
+                    return GlyphImage::default();
+                }
+                let n = (native_w * native_h) as usize;
+                color_pixels = vec![0u32; n];
+                for (i, p) in rgba.pixels().enumerate() {
+                    color_pixels[i] = ((p[3] as u32) << 24)
+                        | ((p[0] as u32) << 16)
+                        | ((p[1] as u32) << 8)
+                        | (p[2] as u32);
+                }
+                premul = false;
+                is_color = true;
+            }
+            BitmapData::Mask(mask) => {
+                native_w = bg.width;
+                native_h = bg.height;
+                if native_w == 0 || native_h == 0 {
+                    return GlyphImage::default();
+                }
+                let Ok(cov) = mask.decode(native_w, native_h) else {
+                    return GlyphImage::default();
+                };
+                mask_pixels = cov;
+                is_color = false;
+            }
+        }
+
+        let target_w = ((native_w as f32) * sx).round().max(1.0) as u32;
+        let target_h = ((native_h as f32) * sy).round().max(1.0) as u32;
+
+        // Scale the decoded pixels to the requested size.
+        let (final_rgba, final_mask) = if is_color {
+            (
+                scale_color(&color_pixels, native_w, native_h, target_w, target_h),
+                Vec::new(),
+            )
+        } else {
+            (
+                Vec::new(),
+                scale_mask(&mask_pixels, native_w, native_h, target_w, target_h),
+            )
+        };
+
+        // Position the bitmap relative to the pen and baseline. `image.x` is
+        // the left edge and `image.y` the top edge, in pixels above the
+        // baseline, matching the outline path's convention.
+        let origin_shift_y = match bg.placement_origin {
+            Origin::TopLeft => 0.0f32,
+            Origin::BottomLeft => -(native_h as f32),
+        };
+        let outer_x = bg.bearing_x * (px / upem);
+        let outer_y = -bg.bearing_y * (px / upem);
+        let final_y_glifo = outer_y + sy * (-bg.inner_bearing_y + origin_shift_y);
+        let image_x = (outer_x + sx * bg.inner_bearing_x).round() as i32;
+        let image_y = (-final_y_glifo).round() as i32;
+
+        GlyphImage {
+            x: image_x,
+            y: image_y,
+            width: target_w,
+            height: target_h,
+            coverage: final_mask,
+            rgba: final_rgba,
+            premul,
+        }
+    }
 }
 
 /// One shaped glyph, relative to the start of its run.
@@ -731,6 +900,8 @@ impl Path {
             width,
             height,
             coverage,
+            rgba: Vec::new(),
+            premul: false,
         }
     }
 }
@@ -773,6 +944,38 @@ impl OutlinePen for Path {
     }
 }
 
+/// Nearest-neighbour scale of an 8-bit mask bitmap.
+fn scale_mask(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return Vec::new();
+    }
+    let mut dst = vec![0u8; (tw * th) as usize];
+    for y in 0..th {
+        let sy = ((y * sh) / th).min(sh - 1);
+        for x in 0..tw {
+            let sx = ((x * sw) / tw).min(sw - 1);
+            dst[(y * tw + x) as usize] = src[(sy * sw + sx) as usize];
+        }
+    }
+    dst
+}
+
+/// Nearest-neighbour scale of a colour bitmap.
+fn scale_color(src: &[u32], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u32> {
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return Vec::new();
+    }
+    let mut dst = vec![0u32; (tw * th) as usize];
+    for y in 0..th {
+        let sy = ((y * sh) / th).min(sh - 1);
+        for x in 0..tw {
+            let sx = ((x * sw) / tw).min(sw - 1);
+            dst[(y * tw + x) as usize] = src[(sy * sw + sx) as usize];
+        }
+    }
+    dst
+}
+
 /// Composite an 8-bit coverage bitmap in one colour, clipped to a rectangle.
 #[allow(clippy::too_many_arguments)]
 fn blit_alpha(
@@ -813,6 +1016,64 @@ fn blit_alpha(
             let db = dst & 0xff;
             let mix = |f: u32, d: u32| ((f * a + d * (255 - a)) / 255) & 0xff;
             buf[base + x as usize] = (mix(r, dr) << 16) | (mix(g, dg) << 8) | mix(b, db);
+        }
+    }
+}
+
+/// Blit a colour bitmap (0xAARRGGBB pixels), clipped to a rectangle. `premul`
+/// says whether the source pixels are already pre-multiplied by their alpha.
+#[allow(clippy::too_many_arguments)]
+fn blit_color(
+    buf: &mut [u32],
+    dst_w: u32,
+    dst_h: u32,
+    x0: i32,
+    y0: i32,
+    w: usize,
+    h: usize,
+    pixels: &[u32],
+    premul: bool,
+    clip: (i32, i32, i32, i32),
+) {
+    let (cx0, cy0, cx1, cy1) = clip;
+    for row in 0..h {
+        let y = y0 + row as i32;
+        if y < 0 || y >= dst_h as i32 || y < cy0 || y >= cy1 {
+            continue;
+        }
+        let base = (y as u32 * dst_w) as usize;
+        for col in 0..w {
+            let x = x0 + col as i32;
+            if x < 0 || x >= dst_w as i32 || x < cx0 || x >= cx1 {
+                continue;
+            }
+            let src = pixels[row * w + col];
+            let a = (src >> 24) & 0xff;
+            if a == 0 {
+                continue;
+            }
+            let sr = (src >> 16) & 0xff;
+            let sg = (src >> 8) & 0xff;
+            let sb = src & 0xff;
+            let dst = buf[base + x as usize];
+            let dr = (dst >> 16) & 0xff;
+            let dg = (dst >> 8) & 0xff;
+            let db = dst & 0xff;
+            let inv = 255 - a;
+            let (or, og, ob) = if premul {
+                (
+                    (sr + dr * inv / 255) & 0xff,
+                    (sg + dg * inv / 255) & 0xff,
+                    (sb + db * inv / 255) & 0xff,
+                )
+            } else {
+                (
+                    (sr * a / 255 + dr * inv / 255) & 0xff,
+                    (sg * a / 255 + dg * inv / 255) & 0xff,
+                    (sb * a / 255 + db * inv / 255) & 0xff,
+                )
+            };
+            buf[base + x as usize] = (or << 16) | (og << 8) | ob;
         }
     }
 }

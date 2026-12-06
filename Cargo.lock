@@ -854,6 +854,7 @@ version = "0.1.0"
 dependencies = [
  "fontdb",
  "harfrust",
+ "image",
  "skrifa 0.50.0",
  "unicode-bidi",
 ]

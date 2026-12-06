@@ -46,7 +46,9 @@ Two things this milestone did *not* do, stated rather than implied:
   character, so a missing glyph falls through to a face that has it instead of
   drawing blank. Cluster shaping still happens per segment, and faces are tried
   in load order.
-- **No colour or bitmap glyphs.** Emoji and the like still draw nothing.
+- **Colour and bitmap glyphs.** Emoji and other bitmap glyphs now fall back to the
+  font's embedded strikes (CBDT/CBLC, sbix, PNG and masked) and blit their
+  decoded pixels. COLR/CPAL vector colour glyphs are not yet painted.
   Hinting is now enabled in `feather-text`: a face that carries TrueType or
   CFF instructions gets them applied per glyph per size, falling back to the
   unhinted outline when the face has none or the hinter refuses.

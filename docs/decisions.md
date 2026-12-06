@@ -45,7 +45,9 @@ the smaller dependency.
 
 ### What it does not do yet
 
-- **Colour and bitmap glyphs.** Emoji still draw nothing.
+- **Colour and bitmap glyphs.** Emoji and other bitmap glyphs now fall back to
+  the font's embedded strikes (CBDT/CBLC, sbix, PNG and masked) and blit their
+  decoded pixels. COLR/CPAL vector colour glyphs are not yet painted.
 - **Hinting.** Outlines are drawn unhinted, so stems are not snapped to the
   pixel grid. At 13 px the supersampling hides most of it; a 9 px UI label is
   where it would show.

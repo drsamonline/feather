@@ -18,3 +18,6 @@ harfrust = "0.16"
 skrifa = "0.50"
 unicode-bidi = "0.3"
 fontdb = "0.23"
+# PNG decoding for sbix and PNG-compressed CBDT bitmap strikes (emoji). Only the
+# png feature is needed; the rest of `image` is unused here.
+image = { version = "0.25", default-features = false, features = ["png"] }
