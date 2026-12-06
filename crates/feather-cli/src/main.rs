@@ -196,11 +196,10 @@ fn cmd_find(args: &[String]) -> Result<(), String> {
         let Some(layer) = doc.text_layer(page) else {
             continue;
         };
-        for word in layer.find(&needle) {
-            if let Some(found) = layer.words.get(word) {
-                println!("page {} — {}", page + 1, found.text);
-                total += 1;
-            }
+        for (start, end) in layer.find_ranges(&needle) {
+            let matched = layer.text_between(start, end);
+            println!("page {} — {}", page + 1, matched);
+            total += 1;
         }
     }
 

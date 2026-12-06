@@ -47,6 +47,9 @@ Two things this milestone did *not* do, stated rather than implied:
   drawing blank. Cluster shaping still happens per segment, and faces are tried
   in load order.
 - **No colour or bitmap glyphs.** Emoji and the like still draw nothing.
+  Hinting is now enabled in `feather-text`: a face that carries TrueType or
+  CFF instructions gets them applied per glyph per size, falling back to the
+  unhinted outline when the face has none or the hinter refuses.
 
 *Measured, release build, this machine:* a page of reflowed Latin text renders
 in 14.6 ms, the Devanagari fixture in 20.4 ms — both well inside the §8 page
@@ -105,7 +108,11 @@ and renderer. Mechanical, but a refactor of every method above it.
 - **Office read mode** — Tier 1 from the plan: parse to blocks, reflow, label it
   approximate. Never page-accurate.
 - **EPUB images and light CSS** — currently text only.
-- **Phrase search** — the matcher is word-level.
+- **Phrase search** — done. `TextLayer::find` now treats a needle with
+  whitespace as a phrase and matches it across consecutive words, returning the
+  starting word index of each hit; single-token needles keep their substring
+  behaviour. `find_ranges` and `find_phrase` expose the covered word span for
+  callers that want to select the whole phrase.
 - **Dropbox** — browse and open a file from a linked Dropbox account. An OAuth
   app, a token store, and a network path in a viewer that has none of those; it
   is the first feature that would make "no cloud" untrue.

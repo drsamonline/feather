@@ -74,22 +74,62 @@ impl TextLayer {
         best.map(|(index, _)| index)
     }
 
-    /// Word indices whose text contains `needle`, case-insensitively.
+    /// Word indices where `needle` matches, case-insensitively.
     ///
-    /// Word-level, not phrase-level: it finds a term wherever it appears, and
-    /// will not match a phrase that spans two words. That is a real limit and
-    /// the search bar says "word" rather than pretending otherwise.
+    /// A single token is matched wherever it appears inside a word, so
+    /// `find("o")` returns every word containing the letter. A needle with
+    /// whitespace is treated as a phrase and matched across consecutive words:
+    /// `find("quick brown")` returns the index of "quick" when "quick" and
+    /// "brown" sit next to each other in reading order. The returned index is
+    /// always the first word of the match, so a phrase hit can be turned into a
+    /// selection by extending `focus` over the following words.
     pub fn find(&self, needle: &str) -> Vec<usize> {
+        self.find_ranges(needle)
+            .into_iter()
+            .map(|(start, _)| start)
+            .collect()
+    }
+
+    /// Word-index ranges `(start, end)` inclusive for every match of `needle`,
+    /// case-insensitively. Single-token needles produce `(i, i)`; phrase
+    /// needles produce the span of words they cover.
+    pub fn find_ranges(&self, needle: &str) -> Vec<(usize, usize)> {
         let needle = needle.trim().to_lowercase();
-        if needle.is_empty() {
+        if needle.is_empty() || self.words.is_empty() {
             return Vec::new();
         }
-        self.words
-            .iter()
-            .enumerate()
-            .filter(|(_, word)| word.text.to_lowercase().contains(&needle))
-            .map(|(index, _)| index)
-            .collect()
+        let tokens: Vec<&str> = needle.split_whitespace().collect();
+        if tokens.len() <= 1 {
+            return self
+                .words
+                .iter()
+                .enumerate()
+                .filter(|(_, word)| word.text.to_lowercase().contains(&needle))
+                .map(|(index, _)| (index, index))
+                .collect();
+        }
+        let n = tokens.len();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + n <= self.words.len() {
+            let joined: String = self.words[i..i + n]
+                .iter()
+                .map(|w| w.text.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if joined.contains(&needle) {
+                out.push((i, i + n - 1));
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Alias for `find_ranges`, for callers that think in phrases.
+    pub fn find_phrase(&self, needle: &str) -> Vec<(usize, usize)> {
+        self.find_ranges(needle)
     }
 
     /// The selected text between two word indices, inclusive.

@@ -27,7 +27,7 @@ use std::collections::HashMap;
 
 use harfrust::{Buffer, Direction, Font as ShapingFont, ShapeOptions, ShaperFont};
 use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use unicode_bidi::BidiInfo;
 
@@ -459,18 +459,23 @@ impl Face {
         let Ok(font) = FontRef::from_index(&self.bytes, self.index) else {
             return GlyphImage::default();
         };
-        let Some(outline) = font.outline_glyphs().get(glyph) else {
+        let outlines = font.outline_glyphs();
+        let Some(outline) = outlines.get(glyph) else {
             return GlyphImage::default();
         };
 
+        // Hint when the font carries instructions for this size: stems land
+        // on pixel boundaries instead of straddling them, which is the whole
+        // point of hinting. Fall back to the unhinted outline if the face
+        // has no instructions or the hinter refuses (a malformed table).
         let mut path = Path::default();
-        if outline
-            .draw(
-                DrawSettings::unhinted(Size::new(px), LocationRef::default()),
-                &mut path,
-            )
-            .is_err()
-        {
+        let hinted = HintingInstance::new(&outlines, Size::new(px), LocationRef::default(), HintingOptions::default())
+            .ok();
+        let draw_result = match &hinted {
+            Some(instance) => outline.draw(DrawSettings::hinted(instance, false), &mut path),
+            None => outline.draw(DrawSettings::unhinted(Size::new(px), LocationRef::default()), &mut path),
+        };
+        if draw_result.is_err() {
             return GlyphImage::default();
         }
         path.fill()
