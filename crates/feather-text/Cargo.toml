@@ -9,5 +9,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-fontdue = "0.9"
+# Shaping, not just character-to-glyph mapping: harfrust is the Rust port of
+# HarfBuzz, skrifa parses the font and scales its outlines, unicode-bidi orders
+# mixed-direction runs. Together they replace fontdue, which could only place
+# one glyph per character and therefore could not set Devanagari, Arabic or
+# Thai correctly.
+harfrust = "0.16"
+skrifa = "0.50"
+unicode-bidi = "0.3"
 fontdb = "0.23"

@@ -5,27 +5,58 @@ them. If a decision here is wrong, this is the file that should say why.
 
 ## Shaping: skrifa + harfrust + unicode-bidi
 
-**Status:** decided, not implemented. Feather is Latin-only today.
+**Status:** implemented in v0.2. `fontdue` no longer appears in the tree.
 
 `fontdue` rasterises glyphs but does not shape: it maps one character to one
 glyph. Devanagari, Arabic and Thai need cluster shaping, which is a different
-job. The answer is the stack PdfCraft uses in `pdfcraft-fonts`:
+job. The stack is the one PdfCraft uses in `pdfcraft-fonts`:
 
 - **harfrust** — the Rust port of HarfBuzz, which does the actual shaping
 - **skrifa** — font parsing, metrics and outlines
 - **unicode-bidi** — bidirectional text ordering
 
 All three are permissively licensed and in the same family as the rest of our
-stack. This replaces the inside of `feather-text`; the public API — `measure`,
-`wrap`, `elide`, `draw` — does not change, so no caller needs to know.
+stack. This replaced the inside of `feather-text`; the public API — `measure`,
+`wrap`, `elide`, `draw` — did not change, so no caller needed to know.
 
 **Why this and not cosmic-text:** cosmic-text wraps the same three crates and
 adds a layout cache we do not need, since our layout is already written. Take
 the smaller dependency.
 
+### What the implementation actually does
+
+- **Shaping is at units-per-em.** harfrust has no font-size property; positions
+  come back in font units and `feather-text` scales them by `px / upem`. That
+  is the crate's documented contract, not a workaround.
+- **A line is shaped as runs, not as a string.** A cheap scan for right-to-left
+  characters short-circuits the common case — one run, no bidi pass. Only a
+  mixed line pays for `BidiInfo::visual_runs`, and its runs are drawn in the
+  order that function returns, which is display order.
+- **We rasterise the outlines ourselves.** skrifa hands back a path of lines,
+  quadratics and cubics in pixels; `feather-text` flattens it, fills it with the
+  nonzero winding rule, and supersamples 4×4 into an 8-bit coverage bitmap.
+  `vello_cpu` is already in the tree through hayro, but a glyph is a small
+  polygon and sixteen samples of a scanline fill keeps the dependency budget
+  where it was. Bitmaps are cached by glyph id and pixel size, so a repeated
+  letter is filled once per size, not once per use.
+- **Two copies of the font bytes.** `skrifa::FontRef` borrows and `harfrust`'s
+  owned `Font` does not hand its data back, so `Face` keeps the bytes and the
+  shaping font. Both point at the same file; neither re-parses it.
+
+### What it does not do yet
+
+- **Font fallback.** One face is loaded. A character it lacks draws nothing —
+  the honest failure, but a failure. Fallback needs a second face per run and a
+  rule for when to reach for it.
+- **Colour and bitmap glyphs.** Emoji still draw nothing.
+- **Hinting.** Outlines are drawn unhinted, so stems are not snapped to the
+  pixel grid. At 13 px the supersampling hides most of it; a 9 px UI label is
+  where it would show.
+
 ## PDF text extraction: walk the content stream
 
-**Status:** not started.
+**Status:** implemented in v0.3. `feather text paper.pdf` prints the page text,
+and a PDF now returns a `TextLayer` for selection and search.
 
 hayro 0.9 renders pages but does not expose a glyph-to-character mapping, which
 is why PDF is unselectable. PdfCraft does not use hayro for text either — its

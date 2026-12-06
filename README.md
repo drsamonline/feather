@@ -63,6 +63,7 @@ look good" but "how long does it take to open a document and draw page one".
 | CBR (RAR comics) | in-process, no helper needed — via the UnRAR decoder, see `LICENSE-UNRAR` |
 | EPUB pipeline — reflowed text, its own layout engine | done, first cut |
 | Text and Markdown — same engine, one file | done |
+| Text shaping — harfrust, skrifa, unicode-bidi: Devanagari, Arabic, bidi | done, v0.2 |
 | `feather` CLI — `info` and `render` | done — measures the budget |
 | Scroll model — page geometry, visible range, zoom anchoring | done, tested |
 | Window — open, fit to width, scroll, zoom, page | done — first light |
@@ -129,8 +130,16 @@ pretends to select in a PDF it cannot read would be worse than one that does not
 
 The tab strip is the only permanent chrome: one chip per document, the active
 one lit, a pin marked with `*`. Labels are drawn with the system's own sans
-face — fontdb finds it, fontdue rasterises it — so no font is embedded and the
-binary does not grow. Latin only for now; a real shaper is its own block.
+face — fontdb finds it, harfrust shapes it, skrifa hands back the outlines and
+feather-text fills them — so no font is embedded and the binary does not grow.
+
+Text is shaped, not merely placed: Devanagari clusters form, `क्ष` is one
+glyph rather than three characters, Arabic joins, and a line that mixes
+left-to-right and right-to-left runs is drawn in the order Unicode says. That
+is `harfrust` (the Rust port of HarfBuzz) for shaping, `skrifa` for scaling
+outlines and `unicode-bidi` for run order, all behind the same four methods as
+before. There is still one face loaded, so a glyph the face does not carry
+comes out blank — font fallback across scripts is the next piece, not a claim.
 
 Open a second file while the viewer is running and it becomes a tab in the
 running window rather than a second window — the first launch owns a loopback
@@ -167,7 +176,8 @@ crates/
   feather-pdf/    PDF pipeline on hayro                          (pure Rust)
   feather-image/  still images, CBZ and CBR — the last through UnRAR C++, the
                   only C++ in the tree
-  feather-text/   glyph rasterisation, shared by the window and the pipelines
+  feather-text/   shaping and rasterisation, shared by the window and the
+                  pipelines — harfrust + skrifa + unicode-bidi, no fontdue
   feather-epub/   reflowable text: strip, wrap, paginate (EPUB, Markdown, txt, DOCX)
   feather-sheet/  workbooks: XLSX read as a grid, one sheet to a page
   feather-slide/  decks: PPTX slides drawn at their own coordinates

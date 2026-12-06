@@ -11,8 +11,10 @@
 //!   zoom magnifies the finished page. That is not how a book reader behaves —
 //!   it reflows at the new width — but it makes `page_count` stable, which the
 //!   rest of the viewer depends on.
-//! * **Latin only**, for the same reason as the rest of the text stack: no
-//!   shaping. A Devanagari book would come out wrong.
+//! * **One face, no fallback.** Scripts are shaped properly since v0.2 — a
+//!   Devanagari book joins and clusters as the font intends — but a character
+//!   the loaded face does not carry draws nothing, because there is no second
+//!   face to reach for.
 
 use std::io::{Cursor, Read};
 use std::sync::Mutex;

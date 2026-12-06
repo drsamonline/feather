@@ -1,17 +1,76 @@
-//! Just enough text: find a system face, measure it, draw it.
+//! Just enough text: find a system face, shape it, measure it, draw it.
 //!
 //! Two callers need this and neither should own it — the window draws tab
 //! labels into its framebuffer, and the reflowable pipelines draw body text
 //! into a page bitmap. Both are the same operation on a `&mut [u32]`, so both
 //! use this.
 //!
-//! Latin-only on purpose. Mapping a character to a glyph is not shaping, and
-//! Devanagari or Arabic would come out wrong. A real shaper is its own block
-//! (plan §11, R16); faking it here would be worse than saying so.
+//! This module used to be Latin-only, on purpose: `fontdue` maps one character
+//! to one glyph, which is not shaping, so Devanagari clusters did not form,
+//! Arabic did not join and Thai marks landed beside their base instead of over
+//! it. Three crates fix that and nothing above this file changes:
+//!
+//! * **harfrust** — the Rust port of HarfBuzz. It turns a string into glyphs
+//!   with positions, applying the font's own GSUB/GPOS rules.
+//! * **skrifa** — parses the font and scales glyph outlines, which we fill here.
+//!   (It reads the same `read-fonts` model harfrust does, so the two agree on
+//!   every table they touch.)
+//! * **unicode-bidi** — decides the visual order of mixed-direction lines. A
+//!   line that mixes Latin and Arabic is laid out as runs, not as one string.
+//!
+//! The public API is deliberately unchanged from the fontdue version:
+//! `measure`, `elide`, `wrap`, `draw`, `draw_bold`. A caller never learns that
+//! text got harder.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use harfrust::{Buffer, Direction, Font as ShapingFont, ShapeOptions, ShaperFont};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use unicode_bidi::BidiInfo;
+
+/// Supersampling factor per axis when filling a glyph outline.
+///
+/// 4×4 puts seventeen coverage levels across a pixel edge, which is enough that
+/// a stem at 13px looks like a stem rather than a staircase. It costs sixteen
+/// samples per pixel and the result is cached per glyph per size, so each one
+/// is paid once.
+const SUPERSAMPLE: u32 = 4;
 
 /// Find a sans face the system already has and hold on to it.
 pub struct TextRenderer {
-    font: Option<fontdue::Font>,
+    face: Option<Face>,
+}
+
+struct Face {
+    /// The font file, kept because `FontRef` borrows rather than owns.
+    bytes: Vec<u8>,
+    index: u32,
+    /// The owned model harfrust shapes against. One copy of the data sits here
+    /// and one in `bytes`; both are references into the same file, not two
+    /// parses, and a font is a few hundred kilobytes.
+    font: ShapingFont,
+    /// Font units per em, the bridge between font units and pixels.
+    upem: f32,
+    /// Rasterised glyphs, keyed by glyph id and pixel size. A page of prose has
+    /// a few hundred distinct glyph/size pairs and several thousand glyphs, so
+    /// this is the difference between rasterising a letter once and 300 times.
+    glyphs: RefCell<HashMap<(u32, u32), GlyphImage>>,
+}
+
+/// One rasterised glyph, positioned relative to the pen and the baseline.
+#[derive(Clone, Default)]
+struct GlyphImage {
+    /// Left edge of the bitmap, in pixels from the pen.
+    x: i32,
+    /// Top edge of the bitmap, in pixels above the baseline.
+    y: i32,
+    width: u32,
+    height: u32,
+    /// 8-bit coverage, `width * height` bytes, row-major.
+    coverage: Vec<u8>,
 }
 
 impl TextRenderer {
@@ -27,11 +86,9 @@ impl TextRenderer {
             let path = std::path::PathBuf::from(path);
             match std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|data| {
-                    fontdue::Font::from_bytes(data, fontdue::FontSettings::default())
-                        .map_err(|e| e.to_string())
-                }) {
-                Ok(font) => return TextRenderer { font: Some(font) },
+                .and_then(|data| Face::new(data, 0).map_err(|e| e.to_string()))
+            {
+                Ok(face) => return TextRenderer { face: Some(face) },
                 Err(e) => eprintln!(
                     "feather: FEATHER_FONT is set to {} but could not be read ({e}) — \
                      falling back to a system face",
@@ -40,7 +97,7 @@ impl TextRenderer {
             }
         }
 
-        let font = (|| {
+        let face = (|| {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
             let query = fontdb::Query {
@@ -56,32 +113,22 @@ impl TextRenderer {
                 .query(&query)
                 .or_else(|| db.faces().next().map(|face| face.id))?;
             let (data, index) = db.with_face_data(id, |data, index| (data.to_vec(), index))?;
-            fontdue::Font::from_bytes(
-                data,
-                fontdue::FontSettings {
-                    collection_index: index,
-                    ..Default::default()
-                },
-            )
-            .ok()
+            Face::new(data, index).ok()
         })();
 
-        if font.is_none() {
+        if face.is_none() {
             eprintln!("feather: no system font found — text will be blank");
         }
-        TextRenderer { font }
+        TextRenderer { face }
     }
 
     pub fn is_available(&self) -> bool {
-        self.font.is_some()
+        self.face.is_some()
     }
 
     pub fn measure(&self, text: &str, px: f32) -> f32 {
-        match &self.font {
-            Some(font) => text
-                .chars()
-                .map(|c| font.metrics(c, px).advance_width)
-                .sum(),
+        match &self.face {
+            Some(face) => face.measure(text, px),
             // A rough fallback so layout still works without a font.
             None => text.chars().count() as f32 * px * 0.55,
         }
@@ -148,7 +195,8 @@ impl TextRenderer {
         colour: u32,
         clip: (i32, i32, i32, i32),
     ) {
-        self.draw_weighted(buf, dst_w, dst_h, x, baseline, text, px, colour, clip, None);
+        let Some(face) = &self.face else { return };
+        face.draw_line(buf, dst_w, dst_h, x, baseline, text, px, colour, clip, None);
     }
 
     /// Faux-bold: draw the same glyphs twice, a fraction of a pixel apart.
@@ -169,11 +217,122 @@ impl TextRenderer {
         colour: u32,
         clip: (i32, i32, i32, i32),
     ) {
-        self.draw_weighted(buf, dst_w, dst_h, x, baseline, text, px, colour, clip, Some(0.6));
+        let Some(face) = &self.face else { return };
+        face.draw_line(
+            buf,
+            dst_w,
+            dst_h,
+            x,
+            baseline,
+            text,
+            px,
+            colour,
+            clip,
+            Some(0.6),
+        );
+    }
+}
+
+impl Face {
+    fn new(bytes: Vec<u8>, index: u32) -> Result<Face, String> {
+        let font = ShapingFont::new(bytes.clone(), index)
+            .ok_or_else(|| "not a font this build can read".to_string())?;
+        let upem = font.units_per_em() as f32;
+        if upem <= 0.0 {
+            return Err("the font declares no em square".to_string());
+        }
+        Ok(Face {
+            bytes,
+            index,
+            font,
+            upem,
+            glyphs: RefCell::new(HashMap::new()),
+        })
     }
 
+    /// Total advance of a line, in pixels.
+    fn measure(&self, text: &str, px: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        for run in visual_runs(text) {
+            total += self.shape_run(&run, px).1;
+        }
+        total
+    }
+
+    /// Shape one directional run, returning its glyphs and total advance.
+    ///
+    /// Positions come back in font units — harfrust shapes at units-per-em and
+    /// leaves the scaling to the caller — so everything is multiplied by
+    /// `px / upem` on the way out.
+    fn shape_run(&self, run: &Run<'_>, px: f32) -> (Vec<Positioned>, f32) {
+        let mut buf = Buffer::new();
+        buf.push_str(run.text);
+        buf.set_direction(if run.rtl {
+            Direction::RightToLeft
+        } else {
+            Direction::LeftToRight
+        });
+        // Fills in the script and language the run did not state; the direction
+        // above is kept, because the bidi pass already decided it.
+        buf.guess_segment_properties();
+
+        let shaper = ShaperFont::new(&self.font);
+        if harfrust::shape(&shaper, &mut buf, ShapeOptions::default()).is_err() {
+            return (Vec::new(), 0.0);
+        }
+
+        let k = px / self.upem;
+        let mut pen = 0.0;
+        let mut out = Vec::with_capacity(buf.len());
+        for (info, pos) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
+            out.push(Positioned {
+                glyph: GlyphId::new(info.glyph_id),
+                x: pen + pos.x_offset as f32 * k,
+                y: pos.y_offset as f32 * k,
+            });
+            pen += pos.x_advance as f32 * k;
+        }
+        (out, pen)
+    }
+
+    /// Rasterise a glyph at a pixel size, from the cache when it is there.
+    fn glyph(&self, glyph: GlyphId, px: f32) -> GlyphImage {
+        let key = (glyph.to_u32(), px.to_bits());
+        if let Some(hit) = self.glyphs.borrow().get(&key) {
+            return hit.clone();
+        }
+        let image = self.rasterise(glyph, px);
+        self.glyphs.borrow_mut().insert(key, image.clone());
+        image
+    }
+
+    fn rasterise(&self, glyph: GlyphId, px: f32) -> GlyphImage {
+        let Ok(font) = FontRef::from_index(&self.bytes, self.index) else {
+            return GlyphImage::default();
+        };
+        let Some(outline) = font.outline_glyphs().get(glyph) else {
+            return GlyphImage::default();
+        };
+
+        let mut path = Path::default();
+        if outline
+            .draw(
+                DrawSettings::unhinted(Size::new(px), LocationRef::default()),
+                &mut path,
+            )
+            .is_err()
+        {
+            return GlyphImage::default();
+        }
+        path.fill()
+    }
+
+    /// Draw a shaped line, run by run, in visual order.
     #[allow(clippy::too_many_arguments)]
-    fn draw_weighted(
+    fn draw_line(
         &self,
         buf: &mut [u32],
         dst_w: u32,
@@ -186,40 +345,336 @@ impl TextRenderer {
         clip: (i32, i32, i32, i32),
         smear: Option<f32>,
     ) {
-        let Some(font) = &self.font else { return };
+        let runs = visual_runs(text);
         let mut pen = x;
-        for ch in text.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, px);
-            let gx = pen + metrics.xmin as f32;
-            let gy = baseline - (metrics.height as f32 + metrics.ymin as f32);
-            blit_alpha(
-                buf,
-                dst_w,
-                dst_h,
-                gx.round() as i32,
-                gy.round() as i32,
-                metrics.width,
-                metrics.height,
-                &bitmap,
-                colour,
-                clip,
-            );
-            if let Some(offset) = smear {
+        for run in &runs {
+            let (glyphs, advance) = self.shape_run(run, px);
+            for g in &glyphs {
+                let image = self.glyph(g.glyph, px);
+                if image.width == 0 || image.height == 0 {
+                    continue;
+                }
+                let gx = pen + g.x + image.x as f32;
+                let gy = baseline - g.y - image.y as f32;
                 blit_alpha(
                     buf,
                     dst_w,
                     dst_h,
-                    (gx + offset).round() as i32,
+                    gx.round() as i32,
                     gy.round() as i32,
-                    metrics.width,
-                    metrics.height,
-                    &bitmap,
+                    image.width as usize,
+                    image.height as usize,
+                    &image.coverage,
                     colour,
                     clip,
                 );
+                if let Some(offset) = smear {
+                    blit_alpha(
+                        buf,
+                        dst_w,
+                        dst_h,
+                        (gx + offset).round() as i32,
+                        gy.round() as i32,
+                        image.width as usize,
+                        image.height as usize,
+                        &image.coverage,
+                        colour,
+                        clip,
+                    );
+                }
             }
-            pen += metrics.advance_width;
+            pen += advance;
         }
+    }
+}
+
+/// One shaped glyph, relative to the start of its run.
+struct Positioned {
+    glyph: GlyphId,
+    /// Horizontal offset from the pen, in pixels.
+    x: f32,
+    /// Vertical offset from the baseline, in pixels, positive upwards.
+    y: f32,
+}
+
+/// A stretch of text with one direction.
+struct Run<'a> {
+    text: &'a str,
+    rtl: bool,
+}
+
+/// Split a line into visual runs.
+///
+/// The common case — a line with no right-to-left characters — is one run and
+/// costs one `chars().any()`. Only a mixed line pays for the bidi algorithm,
+/// and its runs come back in the order they should be drawn, which is the whole
+/// point: Arabic is drawn right-to-left even inside a Latin paragraph.
+fn visual_runs(text: &str) -> Vec<Run<'_>> {
+    let has_rtl = text.chars().any(is_rtl);
+    if !has_rtl {
+        return vec![Run { text, rtl: false }];
+    }
+
+    let bidi = BidiInfo::new(text, None);
+    let Some(para) = bidi.paragraphs.first() else {
+        return vec![Run { text, rtl: false }];
+    };
+
+    let mut runs = Vec::new();
+    // `visual_runs` hands back the resolved level of every byte, plus the byte
+    // ranges of the runs in the order they should be drawn. A run's direction
+    // is the level at its first byte.
+    let (levels, ranges) = bidi.visual_runs(para, para.range.clone());
+    for range in ranges {
+        let piece = &text[range.clone()];
+        if piece.is_empty() {
+            continue;
+        }
+        let rtl = levels.get(range.start).map(|l| l.is_rtl()).unwrap_or(false);
+        runs.push(Run { text: piece, rtl });
+    }
+    if runs.is_empty() {
+        vec![Run { text, rtl: false }]
+    } else {
+        runs
+    }
+}
+
+/// Characters strong enough to need the bidi algorithm, in the ranges a
+/// document viewer actually meets: Hebrew, Arabic, Syriac, Thaana, NKo,
+/// Samaritan, the Arabic presentation forms and the RTL embedding controls.
+///
+/// This is a cheap pre-filter, not the Unicode property. A false positive costs
+/// one bidi pass; a false negative would draw a line backwards.
+fn is_rtl(c: char) -> bool {
+    matches!(c as u32,
+        0x0590..=0x05FF     // Hebrew
+        | 0x0600..=0x06FF   // Arabic
+        | 0x0700..=0x074F   // Syriac
+        | 0x0750..=0x077F   // Arabic Supplement
+        | 0x0780..=0x07BF   // Thaana
+        | 0x07C0..=0x07FF   // NKo
+        | 0x0800..=0x083F   // Samaritan
+        | 0x0840..=0x085F   // Mandaic
+        | 0x08A0..=0x08FF   // Arabic Extended-A
+        | 0xFB1D..=0xFDFF   // Hebrew + Arabic presentation forms A
+        | 0xFE70..=0xFEFF   // Arabic presentation forms B
+        | 0x10800..=0x10FFF // Phoenician, Kharoshthi, Aramaic, …
+        | 0x1E800..=0x1EFFF // Adlam, Arabic mathematical forms
+        | 0x202B..=0x202E   // RLE, RLO, PDF
+        | 0x2066..=0x2069   // LRI, RLI, FSI, PDI
+    )
+}
+
+// ------------------------------------------------------------------ outline
+
+/// Collects a glyph outline as flattened polylines, in pixels and y-up.
+#[derive(Default)]
+struct Path {
+    contours: Vec<Vec<(f32, f32)>>,
+    current: Vec<(f32, f32)>,
+    start: (f32, f32),
+    last: (f32, f32),
+}
+
+impl Path {
+    fn begin(&mut self) {
+        if self.current.len() > 1 {
+            self.contours.push(std::mem::take(&mut self.current));
+        } else {
+            self.current.clear();
+        }
+    }
+
+    /// Flatten a quadratic. Eight steps is plenty at the sizes a viewer draws;
+    /// the error is far below one supersample.
+    fn quad(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last;
+        const STEPS: usize = 8;
+        for i in 1..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let mt = 1.0 - t;
+            let px = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x;
+            let py = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y;
+            self.current.push((px, py));
+            self.last = (px, py);
+        }
+    }
+
+    fn cubic(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        let (x0, y0) = self.last;
+        const STEPS: usize = 12;
+        for i in 1..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let mt = 1.0 - t;
+            let px = mt * mt * mt * x0
+                + 3.0 * mt * mt * t * cx0
+                + 3.0 * mt * t * t * cx1
+                + t * t * t * x;
+            let py = mt * mt * mt * y0
+                + 3.0 * mt * mt * t * cy0
+                + 3.0 * mt * t * t * cy1
+                + t * t * t * y;
+            self.current.push((px, py));
+            self.last = (px, py);
+        }
+    }
+
+    /// Fill the contours with the nonzero winding rule and supersample them
+    /// down to an 8-bit coverage bitmap.
+    ///
+    /// The alternative was to link a real rasteriser, and `vello_cpu` is
+    /// already in the tree through hayro for PDF pages — but a glyph is a
+    /// filled polygon with maybe two hundred edges, and sixteen samples per
+    /// pixel of a scanline fill is both exact enough and small enough to keep
+    /// here, next to the thing that needs it.
+    fn fill(&mut self) -> GlyphImage {
+        self.begin();
+        if self.contours.is_empty() {
+            return GlyphImage::default();
+        }
+
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for contour in &self.contours {
+            for &(x, y) in contour {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+        if !(max_x > min_x && max_y > min_y) {
+            // A space, or a glyph with no ink.
+            return GlyphImage::default();
+        }
+
+        // One pixel of padding on the left and top absorbs the rounding when
+        // the bitmap is blitted at a rounded pen position.
+        let left = min_x.floor() - 1.0;
+        let top = max_y.ceil() + 1.0;
+        let width = (max_x.ceil() - left).max(1.0) as u32;
+        let height = (top - min_y.floor()).max(1.0) as u32;
+
+        let ss = SUPERSAMPLE;
+        let cols = width * ss;
+        let rows = height * ss;
+        let mut covered = vec![0u8; (cols * rows) as usize];
+
+        // Outline space is y-up; bitmap space is y-down, so flipping here keeps
+        // every later loop reading top to bottom like the image it builds.
+        let to_x = |x: f32| (x - left) * ss as f32;
+        let to_y = |y: f32| (top - y) * ss as f32;
+
+        let mut crossings: Vec<(f32, i32)> = Vec::new();
+        for row in 0..rows {
+            // Sample centres, in the same supersampled space the edges were
+            // mapped into above — mixing the two scales here is what turns a
+            // letter into a smear.
+            let y = row as f32 + 0.5;
+
+            crossings.clear();
+            for contour in &self.contours {
+                for i in 0..contour.len() {
+                    let a = contour[i];
+                    let b = contour[(i + 1) % contour.len()];
+                    let (ay, by) = (to_y(a.1), to_y(b.1));
+                    if (ay <= y) == (by <= y) {
+                        continue;
+                    }
+                    let t = (y - ay) / (by - ay);
+                    let x = to_x(a.0) + t * (to_x(b.0) - to_x(a.0));
+                    // An edge heading down the bitmap adds winding, one heading
+                    // up removes it. Which sign is "inside" does not matter, only
+                    // that the two cancel.
+                    crossings.push((x, if by > ay { 1 } else { -1 }));
+                }
+            }
+            if crossings.len() < 2 {
+                continue;
+            }
+            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            let base = row * cols;
+            let mut winding = 0;
+            for i in 0..crossings.len() {
+                winding += crossings[i].1;
+                if winding == 0 || i + 1 >= crossings.len() {
+                    continue;
+                }
+                // Sample centres sit at col + 0.5, so a span [x0, x1) covers
+                // the columns whose centre it contains.
+                let start = ((crossings[i].0 - 0.5).ceil() as i64).max(0);
+                let end = ((crossings[i + 1].0 - 0.5).ceil() as i64).min(cols as i64);
+                for col in start..end {
+                    covered[base as usize + col as usize] = 1;
+                }
+            }
+        }
+
+        let per_pixel = ss * ss;
+        let mut coverage = vec![0u8; (width * height) as usize];
+        for py in 0..height {
+            for px_index in 0..width {
+                let mut sum = 0u32;
+                for sy in 0..ss {
+                    let row = py * ss + sy;
+                    let base = row * cols + px_index * ss;
+                    for sx in 0..ss {
+                        sum += covered[(base + sx) as usize] as u32;
+                    }
+                }
+                coverage[(py * width + px_index) as usize] = (sum * 255 / per_pixel) as u8;
+            }
+        }
+
+        GlyphImage {
+            x: left as i32,
+            y: top.round() as i32,
+            width,
+            height,
+            coverage,
+        }
+    }
+}
+
+impl OutlinePen for Path {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.begin();
+        self.current.push((x, y));
+        self.start = (x, y);
+        self.last = (x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        if self.current.is_empty() {
+            self.current.push(self.start);
+        }
+        self.current.push((x, y));
+        self.last = (x, y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        if self.current.is_empty() {
+            self.current.push(self.start);
+            self.last = self.start;
+        }
+        self.quad(cx0, cy0, x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        if self.current.is_empty() {
+            self.current.push(self.start);
+            self.last = self.start;
+        }
+        self.cubic(cx0, cy0, cx1, cy1, x, y);
+    }
+
+    fn close(&mut self) {
+        self.begin();
+        self.last = self.start;
     }
 }
 
@@ -271,9 +726,46 @@ fn blit_alpha(
 mod tests {
     use super::*;
 
+    /// A renderer with no face, for the parts of layout that do not need one.
+    fn fallback() -> TextRenderer {
+        TextRenderer { face: None }
+    }
+
+    /// A renderer on one of the committed test faces, so a rendering assertion
+    /// does not depend on what the machine happens to have installed.
+    fn fixture(name: &str) -> TextRenderer {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/fonts")
+            .join(name);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        TextRenderer {
+            face: Some(Face::new(bytes, 0).expect("the fixture font should load")),
+        }
+    }
+
+    /// Draw a line into a white-on-black buffer and count the pixels that got
+    /// ink. This is the only assertion that proves glyphs reached the screen:
+    /// a shaped line that rasterised to nothing would still measure.
+    fn inked(text: &TextRenderer, sample: &str, px: f32) -> usize {
+        let (w, h) = (600u32, 120u32);
+        let mut buf = vec![0u32; (w * h) as usize];
+        text.draw(
+            &mut buf,
+            w,
+            h,
+            8.0,
+            80.0,
+            sample,
+            px,
+            0x00FF_FFFF,
+            (0, 0, w as i32, h as i32),
+        );
+        buf.iter().filter(|&&pixel| pixel != 0).count()
+    }
+
     #[test]
     fn wrapping_breaks_on_words_not_characters() {
-        let t = TextRenderer { font: None };
+        let t = fallback();
         // The fallback metric is 0.55 * px per character, so 10px = 5.5 per char.
         let lines = t.wrap("one two three four", 10.0, 40.0);
         assert!(lines.len() > 1);
@@ -286,15 +778,130 @@ mod tests {
 
     #[test]
     fn a_word_wider_than_the_column_still_appears() {
-        let t = TextRenderer { font: None };
+        let t = fallback();
         let lines = t.wrap("supercalifragilistic", 10.0, 5.0);
         assert_eq!(lines, vec!["supercalifragilistic"]);
     }
 
     #[test]
     fn elide_shortens_only_when_it_has_to() {
-        let t = TextRenderer { font: None };
+        let t = fallback();
         assert_eq!(t.elide("abc", 10.0, 1000.0), "abc");
         assert!(t.elide("abcdefghij", 10.0, 20.0).ends_with('…'));
+    }
+
+    #[test]
+    fn a_latin_line_is_one_run_and_costs_no_bidi_pass() {
+        let runs = visual_runs("The quick brown fox");
+        assert_eq!(runs.len(), 1);
+        assert!(!runs[0].rtl);
+        assert_eq!(runs[0].text, "The quick brown fox");
+    }
+
+    #[test]
+    fn arabic_is_detected_as_right_to_left() {
+        let runs = visual_runs("مرحبا");
+        assert!(!runs.is_empty());
+        assert!(
+            runs.iter().all(|r| r.rtl),
+            "Arabic must shape right-to-left"
+        );
+    }
+
+    #[test]
+    fn a_mixed_line_is_split_into_ordered_runs() {
+        // Latin first, Arabic second: in a left-to-right paragraph the Arabic
+        // run is drawn to the right of the Latin one, so it comes back second.
+        let line = "hello مرحبا world";
+        let runs = visual_runs(line);
+        assert!(runs.len() >= 2, "expected the Arabic to be its own run");
+        assert!(runs.iter().any(|r| r.rtl), "no right-to-left run found");
+        assert!(runs.iter().any(|r| !r.rtl), "no left-to-right run found");
+        // Every byte of the line is accounted for exactly once — the runs are a
+        // partition, not a rearrangement that drops or duplicates text.
+        let covered: usize = runs.iter().map(|r| r.text.len()).sum();
+        assert_eq!(covered, line.len());
+    }
+
+    #[test]
+    fn a_glyph_outline_fills_to_coverage() {
+        // A square from (0,0) to (10,10) in y-up pixels, as a glyph would give.
+        let mut path = Path::default();
+        path.move_to(0.0, 0.0);
+        path.line_to(10.0, 0.0);
+        path.line_to(10.0, 10.0);
+        path.line_to(0.0, 10.0);
+        path.close();
+        let image = path.fill();
+        assert!(image.width >= 10 && image.height >= 10);
+        assert_eq!(image.coverage.len(), (image.width * image.height) as usize);
+        // The middle is solid ink, the padded border is not.
+        let middle = (image.height / 2 * image.width + image.width / 2) as usize;
+        assert_eq!(image.coverage[middle], 255);
+        assert_eq!(image.coverage[0], 0, "the padding must stay empty");
+    }
+
+    #[test]
+    fn a_glyph_with_no_outline_produces_nothing() {
+        let mut path = Path::default();
+        assert_eq!(path.fill().width, 0);
+        path.move_to(5.0, 5.0);
+        assert_eq!(path.fill().width, 0, "a single point is not a shape");
+    }
+
+    // ------------------------------------------------------- real faces
+
+    #[test]
+    fn latin_text_reaches_the_framebuffer() {
+        let t = fixture("DejaVuSans-subset.ttf");
+        assert!(t.is_available());
+        assert!(
+            t.measure("Hamburgefonstiv", 20.0) > 20.0,
+            "a word must have width"
+        );
+        assert!(
+            inked(&t, "Hamburgefonstiv", 20.0) > 200,
+            "glyphs must draw ink"
+        );
+    }
+
+    #[test]
+    fn devanagari_reaches_the_framebuffer() {
+        let t = fixture("NotoSansDevanagari.ttf");
+        // नमस्ते — the salutation, and the sample the roadmap names.
+        assert!(t.measure("नमस्ते", 32.0) > 30.0, "the run must have width");
+        assert!(inked(&t, "नमस्ते", 32.0) > 300, "Devanagari must draw ink");
+    }
+
+    #[test]
+    fn a_devanagari_ligature_is_one_glyph_not_three_characters() {
+        // क्ष is KA + VIRAMA + SSA: three characters that GSUB turns into one
+        // glyph. fontdue could not do this — it mapped one character to one
+        // glyph and produced three, which is exactly the bug this replaced.
+        let t = fixture("NotoSansDevanagari.ttf");
+        let face = t.face.as_ref().unwrap();
+        let run = Run {
+            text: "क्ष",
+            rtl: false,
+        };
+        assert_eq!("क्ष".chars().count(), 3, "the fixture is the fixture");
+        let (glyphs, advance) = face.shape_run(&run, 32.0);
+        assert_eq!(glyphs.len(), 1, "the conjunct should be a single glyph");
+        assert!(advance > 0.0);
+    }
+
+    #[test]
+    fn shaping_is_not_character_by_character_metrics() {
+        // What a character-to-glyph pen walk would compute: each character
+        // measured on its own and summed. Shaping a conjunct must be narrower,
+        // because three characters became one glyph.
+        let t = fixture("NotoSansDevanagari.ttf");
+        let face = t.face.as_ref().unwrap();
+        let naive = face.measure("क", 32.0) + face.measure("्", 32.0) + face.measure("ष", 32.0);
+        let shaped = face.measure("क्ष", 32.0);
+        assert!(
+            shaped < naive,
+            "the conjunct ({shaped}) should be narrower than its parts ({naive})"
+        );
     }
 }

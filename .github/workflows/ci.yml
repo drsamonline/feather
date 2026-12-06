@@ -90,6 +90,22 @@ jobs:
           cargo run --release -p feather-cli -- render tests/fixtures/book.epub 1 -o "$RUNNER_TEMP/book.png"
           check_png "$RUNNER_TEMP/book.png"
 
+          # Shaping. Devanagari must form clusters and place its matras, which is
+          # the v0.2 acceptance test, and it needs the committed face because no
+          # runner carries one.
+          FEATHER_FONT=tests/fixtures/fonts/NotoSansDevanagari.ttf \
+            cargo run --release -p feather-cli -- render tests/fixtures/devanagari.txt 1 \
+            -o "$RUNNER_TEMP/devanagari.png" -s 1.5
+          check_png "$RUNNER_TEMP/devanagari.png"
+          # A page of real glyphs is tens of kilobytes; a blank one is not. This
+          # is the check that would have caught "the shaper produced nothing".
+          devanagari_bytes=$(wc -c < "$RUNNER_TEMP/devanagari.png" | tr -d ' ')
+          echo "devanagari page: $devanagari_bytes bytes"
+          if [ "$devanagari_bytes" -lt 8000 ]; then
+            echo "::error::the Devanagari page is $devanagari_bytes bytes — nothing was shaped"
+            exit 1
+          fi
+
           # The headless half of selection: the text layer a copy would use.
           text=$(cargo run --release -p feather-cli -- text tests/fixtures/book.epub)
           echo "$text" | head -3

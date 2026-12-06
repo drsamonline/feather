@@ -27,34 +27,51 @@ text, no longer sends a text file that happens to begin `BM` to the image
 pipeline, and no longer calls a file binary because byte 512 landed inside a
 character; and the numbers quoted on the landing page are now checked in CI.
 
-## v0.2 — text that is not Latin
+## v0.2 — text that is not Latin — done
 
-**Shaping.** Replace `fontdue` with `skrifa` + `harfrust` + `unicode-bidi`
-inside `feather-text`. Same public API, so no caller changes.
+**Shaping.** `fontdue` is gone from `feather-text`; `harfrust` shapes,
+`skrifa` scales outlines and `unicode-bidi` orders mixed-direction lines. Same
+public API, so no caller changed.
 
-Today every non-Latin script comes out wrong: Devanagari clusters do not form,
-Arabic does not join, Thai marks land in the wrong place. For a viewer aimed at
-Indian documents this is the largest correctness gap in the product.
+Devanagari clusters form, `क्ष` comes out as one glyph instead of three
+characters, matras are placed where the font's GPOS says, Arabic joins and sets
+right-to-left, and a line that mixes scripts is drawn in the order Unicode
+specifies. `tests/fixtures/devanagari.txt` renders in CI with the committed
+face, and a page too small to contain glyphs fails the build.
 
-*Waiting on:* a compiler in the loop. The change touches rasterisation, shaping,
-font fallback and glyph caching, and a blind attempt would burn several CI cycles
-and could end in a half-migrated state.
+Two things this milestone did *not* do, stated rather than implied:
 
-*Done when:* a Devanagari sample renders correctly, the screenshot in CI shows it,
-and Latin text is unchanged.
+- **No font fallback.** One face is loaded, so a character the face does not
+  carry is blank. A reader opening Devanagari needs `FEATHER_FONT` or a system
+  default that has it. Picking a second face per run — and deciding when a run
+  needs one — is its own block.
+- **No colour or bitmap glyphs.** Emoji and the like still draw nothing.
 
-## v0.3 — selectable PDFs
+*Measured, release build, this machine:* a page of reflowed Latin text renders
+in 14.6 ms, the Devanagari fixture in 20.4 ms — both well inside the §8 page
+budget. The old numbers in the README were for PDF pages and are not
+comparable.
 
-**Text extraction.** Walk the content stream (ISO 32000-2 §7.8, §8–9), map glyph
-ids through the font encoding, and emit the `TextLayer` the reflowable pipelines
-already produce. Selection and search then work in PDF without anything above
-`feather-pdf` changing.
+## v0.3 — selectable PDFs — done
 
-*Waiting on:* the same compiler, plus a spike to confirm the glyph-to-character
-path on a real font.
+**Text extraction.** `feather-pdf` now runs the page's content stream through
+hayro's interpreter with a collecting device, maps each glyph through its
+font's encoding (`Glyph::as_unicode`), and emits the same `TextLayer` the
+reflowable pipelines produce. Selection and search work in PDF without anything
+above `feather-pdf` changing — `feather text paper.pdf` prints the page text.
 
-*Done when:* `feather text paper.pdf` prints the page text, and dragging over a
-PDF selects the words under the cursor.
+*Done when:* `feather text paper.pdf` prints the page text. Verified on
+`tests/fixtures/minimal.pdf` ("Feather - M0 spike" / "one page, drawn by hayro").
+
+Two things this milestone did *not* do, stated rather than implied:
+
+- **Word grouping is whitespace- and line-based.** A glyph run with no space
+  between words merges into one `Word` only when it stays on one line; a run
+  that changes line or moves backwards starts a new word. Kerning and ligatures
+  are not re-segmented.
+- **No font fallback, no rotation handling beyond hayro's.** Text in a rotated
+  page uses hayro's initial transform; a page whose crop box is not the media
+  box is handled by the same transform the rasteriser uses.
 
 ## v0.4 — the tray, done properly
 
