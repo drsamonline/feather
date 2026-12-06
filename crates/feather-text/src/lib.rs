@@ -1255,6 +1255,39 @@ mod tests {
     }
 
     #[test]
+    fn emoji_bitmap_glyphs_draw_ink() {
+        let t = fixture("NotoColorEmoji-subset.ttf");
+        assert!(t.is_available());
+        assert!(t.measure("😀", 32.0) > 0.0, "an emoji run must have width");
+        assert!(
+            inked(&t, "😀🚀❤", 32.0) > 100,
+            "bitmap (emoji) glyphs must draw ink"
+        );
+    }
+
+    #[test]
+    fn mixed_script_falls_back_to_a_face_with_the_glyph() {
+        // The primary face is Latin-only; the Devanagari run must be taken
+        // from the fallback face, exercising the segment_faces path.
+        let primary_bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/fonts/DejaVuSans-subset.ttf"),
+        )
+        .unwrap();
+        let fallback_bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/fonts/NotoSansDevanagari.ttf"),
+        )
+        .unwrap();
+        let t = TextRenderer {
+            face: Some(Face::new(primary_bytes, 0).expect("primary font should load")),
+            fallbacks: vec![Face::new(fallback_bytes, 0).expect("fallback font should load")],
+        };
+        assert!(t.measure("नमस्ते", 32.0) > 30.0);
+        assert!(inked(&t, "नमस्ते", 32.0) > 300);
+    }
+
+    #[test]
     fn a_devanagari_ligature_is_one_glyph_not_three_characters() {
         // क्ष is KA + VIRAMA + SSA: three characters that GSUB turns into one
         // glyph. fontdue could not do this — it mapped one character to one

@@ -32,6 +32,14 @@ CI renders `tests/fixtures/devanagari.txt` through this face on every push and
 fails if the resulting page is small enough to be blank. That is the whole
 acceptance test for shaping: a page of glyphs, or a build that says so.
 
+## The emoji face
+
+`NotoColorEmoji-subset.ttf` is a subset of Noto Color Emoji (CBDT/CBLC) cut
+down to three glyphs (😀 🚀 ❤) with `fontTools.subset`. It exists so the
+bitmap-glyph path in `feather-text` has a deterministic fixture in CI: a
+test asserts that these glyphs draw ink, which they could not before the
+bitmap-strike fallback was implemented.
+
 ## Licence
 
 `NotoSansDevanagari.ttf` is under the SIL Open Font License 1.1 — the full text
