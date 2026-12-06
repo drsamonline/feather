@@ -45,13 +45,17 @@ the smaller dependency.
 
 ### What it does not do yet
 
-- **Font fallback.** One face is loaded. A character it lacks draws nothing —
-  the honest failure, but a failure. Fallback needs a second face per run and a
-  rule for when to reach for it.
 - **Colour and bitmap glyphs.** Emoji still draw nothing.
 - **Hinting.** Outlines are drawn unhinted, so stems are not snapped to the
   pixel grid. At 13 px the supersampling hides most of it; a 9 px UI label is
   where it would show.
+
+### Font fallback (implemented)
+
+`TextRenderer` now keeps the primary face plus up to 32 system faces loaded at
+startup. A line is segmented by which face carries each character, and each
+segment is shaped and drawn with that face. A character no loaded face carries
+still draws nothing.
 
 ## PDF text extraction: walk the content stream
 

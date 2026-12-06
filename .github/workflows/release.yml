@@ -54,11 +54,9 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      # No --locked: this repository has no Cargo.lock yet, because no cargo has
-      # ever run in the environment it was written in. The moment a build
-      # generates one, commit it and add --locked back.
+      # The lockfile is committed, so the release build is reproducible.
       - name: Build
-        run: cargo build --release -p feather-app --target ${{ matrix.target }}
+        run: cargo build --release -p feather-app --target ${{ matrix.target }} --locked
 
       - name: Package
         shell: bash

@@ -42,6 +42,9 @@ const SUPERSAMPLE: u32 = 4;
 /// Find a sans face the system already has and hold on to it.
 pub struct TextRenderer {
     face: Option<Face>,
+    /// Faces tried in order when the primary lacks a glyph. Empty when there
+    /// is no primary or no system fonts were found.
+    fallbacks: Vec<Face>,
 }
 
 struct Face {
@@ -88,7 +91,12 @@ impl TextRenderer {
                 .map_err(|e| e.to_string())
                 .and_then(|data| Face::new(data, 0).map_err(|e| e.to_string()))
             {
-                Ok(face) => return TextRenderer { face: Some(face) },
+                Ok(face) => {
+                    return TextRenderer {
+                        face: Some(face),
+                        fallbacks: system_faces(),
+                    }
+                }
                 Err(e) => eprintln!(
                     "feather: FEATHER_FONT is set to {} but could not be read ({e}) — \
                      falling back to a system face",
@@ -119,19 +127,77 @@ impl TextRenderer {
         if face.is_none() {
             eprintln!("feather: no system font found — text will be blank");
         }
-        TextRenderer { face }
+        TextRenderer {
+            face,
+            fallbacks: system_faces(),
+        }
     }
 
     pub fn is_available(&self) -> bool {
-        self.face.is_some()
+        self.face.is_some() || !self.fallbacks.is_empty()
+    }
+
+    fn all_faces(&self) -> Vec<&Face> {
+        let mut v = Vec::new();
+        if let Some(f) = &self.face {
+            v.push(f);
+        }
+        for f in &self.fallbacks {
+            v.push(f);
+        }
+        v
+    }
+
+    fn face_index_for(&self, ch: char, faces: &[&Face]) -> usize {
+        for (i, f) in faces.iter().enumerate() {
+            if f.has_char(ch) {
+                return i;
+            }
+        }
+        0
+    }
+
+    fn segment_faces<'a>(&self, text: &'a str, faces: &[&Face]) -> Vec<(&'a str, usize)> {
+        let mut out = Vec::new();
+        if faces.is_empty() {
+            return out;
+        }
+        let mut seg_start = 0usize;
+        let mut prev_face: Option<usize> = None;
+        let mut byte = 0usize;
+        for ch in text.chars() {
+            let f = self.face_index_for(ch, faces);
+            if prev_face.is_none() {
+                prev_face = Some(f);
+                seg_start = byte;
+            } else if prev_face != Some(f) {
+                out.push((&text[seg_start..byte], prev_face.unwrap()));
+                seg_start = byte;
+                prev_face = Some(f);
+            }
+            byte += ch.len_utf8();
+        }
+        if let Some(pf) = prev_face {
+            if seg_start < text.len() {
+                out.push((&text[seg_start..], pf));
+            }
+        }
+        out
     }
 
     pub fn measure(&self, text: &str, px: f32) -> f32 {
-        match &self.face {
-            Some(face) => face.measure(text, px),
+        let faces = self.all_faces();
+        if faces.is_empty() {
             // A rough fallback so layout still works without a font.
-            None => text.chars().count() as f32 * px * 0.55,
+            return text.chars().count() as f32 * px * 0.55;
         }
+        let mut total = 0.0;
+        for run in visual_runs(text) {
+            for (seg, idx) in self.segment_faces(run.text, &faces) {
+                total += faces[idx].measure(seg, px);
+            }
+        }
+        total
     }
 
     /// Shorten with an ellipsis until it fits.
@@ -195,8 +261,42 @@ impl TextRenderer {
         colour: u32,
         clip: (i32, i32, i32, i32),
     ) {
-        let Some(face) = &self.face else { return };
-        face.draw_line(buf, dst_w, dst_h, x, baseline, text, px, colour, clip, None);
+        let faces = self.all_faces();
+        if faces.is_empty() {
+            return;
+        }
+        let runs = visual_runs(text);
+        let mut pen = x;
+        for run in &runs {
+            for (seg, idx) in self.segment_faces(run.text, &faces) {
+                let f = faces[idx];
+                let (glyphs, advance) = f.shape_run(&Run {
+                    text: seg,
+                    rtl: run.rtl,
+                }, px);
+                for g in &glyphs {
+                    let image = f.glyph(g.glyph, px);
+                    if image.width == 0 || image.height == 0 {
+                        continue;
+                    }
+                    let gx = pen + g.x + image.x as f32;
+                    let gy = baseline - g.y - image.y as f32;
+                    blit_alpha(
+                        buf,
+                        dst_w,
+                        dst_h,
+                        gx.round() as i32,
+                        gy.round() as i32,
+                        image.width as usize,
+                        image.height as usize,
+                        &image.coverage,
+                        colour,
+                        clip,
+                    );
+                }
+                pen += advance;
+            }
+        }
     }
 
     /// Faux-bold: draw the same glyphs twice, a fraction of a pixel apart.
@@ -217,19 +317,57 @@ impl TextRenderer {
         colour: u32,
         clip: (i32, i32, i32, i32),
     ) {
-        let Some(face) = &self.face else { return };
-        face.draw_line(
-            buf,
-            dst_w,
-            dst_h,
-            x,
-            baseline,
-            text,
-            px,
-            colour,
-            clip,
-            Some(0.6),
-        );
+        let faces = self.all_faces();
+        if faces.is_empty() {
+            return;
+        }
+        let runs = visual_runs(text);
+        let mut pen = x;
+        for run in &runs {
+            for (seg, idx) in self.segment_faces(run.text, &faces) {
+                let f = faces[idx];
+                let (glyphs, advance) = f.shape_run(
+                    &Run {
+                        text: seg,
+                        rtl: run.rtl,
+                    },
+                    px,
+                );
+                for g in &glyphs {
+                    let image = f.glyph(g.glyph, px);
+                    if image.width == 0 || image.height == 0 {
+                        continue;
+                    }
+                    let gx = pen + g.x + image.x as f32;
+                    let gy = baseline - g.y - image.y as f32;
+                    blit_alpha(
+                        buf,
+                        dst_w,
+                        dst_h,
+                        gx.round() as i32,
+                        gy.round() as i32,
+                        image.width as usize,
+                        image.height as usize,
+                        &image.coverage,
+                        colour,
+                        clip,
+                    );
+                    blit_alpha(
+                        buf,
+                        dst_w,
+                        dst_h,
+                        (gx + 0.6).round() as i32,
+                        gy.round() as i32,
+                        image.width as usize,
+                        image.height as usize,
+                        &image.coverage,
+                        colour,
+                        clip,
+                    );
+                }
+                pen += advance;
+            }
+        }
     }
 }
 
@@ -248,6 +386,14 @@ impl Face {
             upem,
             glyphs: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// Whether this face carries a glyph for the character.
+    fn has_char(&self, ch: char) -> bool {
+        let Ok(font) = FontRef::from_index(&self.bytes, self.index) else {
+            return false;
+        };
+        font.charmap().map(ch).is_some()
     }
 
     /// Total advance of a line, in pixels.
@@ -330,62 +476,6 @@ impl Face {
         path.fill()
     }
 
-    /// Draw a shaped line, run by run, in visual order.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_line(
-        &self,
-        buf: &mut [u32],
-        dst_w: u32,
-        dst_h: u32,
-        x: f32,
-        baseline: f32,
-        text: &str,
-        px: f32,
-        colour: u32,
-        clip: (i32, i32, i32, i32),
-        smear: Option<f32>,
-    ) {
-        let runs = visual_runs(text);
-        let mut pen = x;
-        for run in &runs {
-            let (glyphs, advance) = self.shape_run(run, px);
-            for g in &glyphs {
-                let image = self.glyph(g.glyph, px);
-                if image.width == 0 || image.height == 0 {
-                    continue;
-                }
-                let gx = pen + g.x + image.x as f32;
-                let gy = baseline - g.y - image.y as f32;
-                blit_alpha(
-                    buf,
-                    dst_w,
-                    dst_h,
-                    gx.round() as i32,
-                    gy.round() as i32,
-                    image.width as usize,
-                    image.height as usize,
-                    &image.coverage,
-                    colour,
-                    clip,
-                );
-                if let Some(offset) = smear {
-                    blit_alpha(
-                        buf,
-                        dst_w,
-                        dst_h,
-                        (gx + offset).round() as i32,
-                        gy.round() as i32,
-                        image.width as usize,
-                        image.height as usize,
-                        &image.coverage,
-                        colour,
-                        clip,
-                    );
-                }
-            }
-            pen += advance;
-        }
-    }
 }
 
 /// One shaped glyph, relative to the start of its run.
@@ -722,13 +812,37 @@ fn blit_alpha(
     }
 }
 
+/// Load every face the system exposes, for use as fallbacks. Bounded so a
+/// machine with hundreds of fonts does not turn one missing glyph into a
+/// multi-second load; the first thirty-two are enough for a viewer.
+fn system_faces() -> Vec<Face> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let mut out = Vec::new();
+    for info in db.faces() {
+        let id = info.id;
+        if let Some((data, index)) = db.with_face_data(id, |data, index| (data.to_vec(), index)) {
+            if let Ok(face) = Face::new(data, index) {
+                out.push(face);
+            }
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A renderer with no face, for the parts of layout that do not need one.
     fn fallback() -> TextRenderer {
-        TextRenderer { face: None }
+        TextRenderer {
+            face: None,
+            fallbacks: Vec::new(),
+        }
     }
 
     /// A renderer on one of the committed test faces, so a rendering assertion
@@ -740,6 +854,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         TextRenderer {
             face: Some(Face::new(bytes, 0).expect("the fixture font should load")),
+            fallbacks: Vec::new(),
         }
     }
 

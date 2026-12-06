@@ -323,6 +323,9 @@ impl Selection {
 enum UserEvent {
     PageReady,
     OpenPath(String),
+    OpenDialog,
+    Summon,
+    Quit,
 }
 
 /// Try to hand a path to an instance that is already running.
@@ -362,6 +365,68 @@ fn start_listener(proxy: EventLoopProxy<UserEvent>) {
         .ok();
 }
 
+
+#[cfg(target_os = "linux")]
+fn start_tray(proxy: EventLoopProxy<UserEvent>) {
+    use ksni::blocking::TrayMethods;
+    #[derive(Clone)]
+    struct FeatherTray {
+        proxy: EventLoopProxy<UserEvent>,
+    }
+    impl std::fmt::Debug for FeatherTray {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FeatherTray")
+        }
+    }
+    impl ksni::Tray for FeatherTray {
+        fn id(&self) -> String {
+            "feather".into()
+        }
+        fn icon_name(&self) -> String {
+            "application-x-executable".into()
+        }
+        fn title(&self) -> String {
+            "Feather".into()
+        }
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            use ksni::menu::*;
+            let open_proxy = self.proxy.clone();
+            let summon_proxy = self.proxy.clone();
+            let quit_proxy = self.proxy.clone();
+            vec![
+                StandardItem {
+                    label: "Open\u{2026}".into(),
+                    activate: Box::new(move |_| {
+                        let _ = open_proxy.send_event(UserEvent::OpenDialog);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Summon".into(),
+                    activate: Box::new(move |_| {
+                        let _ = summon_proxy.send_event(UserEvent::Summon);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Quit".into(),
+                    activate: Box::new(move |_| {
+                        let _ = quit_proxy.send_event(UserEvent::Quit);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+    let tray = FeatherTray { proxy };
+    if let Ok(handle) = tray.spawn() {
+        Box::leak(Box::new(handle));
+    }
+}
 
 /// Cut a full-page raster into the tiles the cache stores.
 fn slice_tiles(rgba: &[u8], width: u32, height: u32) -> Vec<TileData> {
@@ -1604,6 +1669,23 @@ impl ApplicationHandler<UserEvent> for App {
                     w.request_redraw();
                 }
             }
+            UserEvent::OpenDialog => {
+                self.open_dialog();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            UserEvent::Summon => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(false);
+                    let _ = w.focus_window();
+                    w.request_redraw();
+                }
+            }
+            UserEvent::Quit => {
+                self.save_session();
+                std::process::exit(0);
+            }
         }
     }
 
@@ -2026,6 +2108,8 @@ ENVIRONMENT:
     let started = Instant::now();
     let renderer = Renderer::spawn(event_loop.create_proxy());
     start_listener(event_loop.create_proxy());
+    #[cfg(target_os = "linux")]
+    start_tray(event_loop.create_proxy());
 
     let mut app = App::new(renderer);
     if let Some(path) = path {

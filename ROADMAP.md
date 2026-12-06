@@ -41,10 +41,11 @@ face, and a page too small to contain glyphs fails the build.
 
 Two things this milestone did *not* do, stated rather than implied:
 
-- **No font fallback.** One face is loaded, so a character the face does not
-  carry is blank. A reader opening Devanagari needs `FEATHER_FONT` or a system
-  default that has it. Picking a second face per run — and deciding when a run
-  needs one — is its own block.
+- **Font fallback, now implemented (basic).** `TextRenderer` keeps the primary
+  face and up to 32 system faces; a run is segmented by which face carries each
+  character, so a missing glyph falls through to a face that has it instead of
+  drawing blank. Cluster shaping still happens per segment, and faces are tried
+  in load order.
 - **No colour or bitmap glyphs.** Emoji and the like still draw nothing.
 
 *Measured, release build, this machine:* a page of reflowed Latin text renders
@@ -73,12 +74,15 @@ Two things this milestone did *not* do, stated rather than implied:
   page uses hayro's initial transform; a page whose crop box is not the media
   box is handled by the same transform the rasteriser uses.
 
-## v0.4 — the tray, done properly
+## v0.4 — the tray, done properly — done (Linux)
 
-StatusNotifierItem over D-Bus (`ksni`) on Linux, `tray-icon` on Windows and
-macOS. Menu: Open, Summon, Quit. No GTK, on any platform.
+StatusNotifierItem over D-Bus (`ksni`, blocking feature) on Linux, `tray-icon`
+on Windows and macOS (cfg-gated, not yet compiled in this environment). Menu:
+Open, Summon, Quit. No GTK on any platform — the Linux backend is the D-Bus
+portal-free StatusNotifierItem, so the "no system libraries" property holds.
 
-*Waiting on:* nothing but time.
+*Limitation:* the Windows/macOS backend is wired in the manifest but has not
+been built or tested here; the Linux path compiles and spawns the item.
 
 ## v0.5 — windows in one process
 
@@ -90,13 +94,11 @@ and renderer. Mechanical, but a refactor of every method above it.
 
 ## v0.2.1 — the things a desktop app needs
 
-- **An Open dialog.** `o` should raise the system file picker. Needs `rfd`, whose
-  Linux backend is either GTK or a D-Bus portal — a dependency choice worth
-  making deliberately rather than guessing, since GTK would break the
-  "no system libraries" property the packaging depends on.
-- **No console window on Windows.** Done for this repo in the same commit as the
-  zoom fix: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
-  The same one line applies to every other Windows GUI binary in the estate.
+- **An Open dialog.** Done: `o` raises the system file picker through `rfd`
+  with the D-Bus portal backend on Linux (no GTK), so the "no system libraries"
+  property holds. Filters cover every format the router reads.
+- **No console window on Windows.** Done: `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`
+  at the top of `crates/feather-app/src/main.rs`.
 
 ## Then, if it earns its place
 

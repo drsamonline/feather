@@ -28,3 +28,11 @@ softbuffer = "0.4"
 arboard = "3"
 global-hotkey = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Tray icon. Linux uses a StatusNotifierItem over D-Bus (ksni) so no GTK is
+# pulled in; Windows and macOS use tray-icon. Two backends, one behaviour.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", features = ["blocking"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.19"
