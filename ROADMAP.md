@@ -60,6 +60,12 @@ comparable.
 
 ## v0.3 — selectable PDFs — done
 
+> **The README contradicted this section until 2026-12-11.** It said "PDF cannot yet,
+> because hayro hands back a page image" — true before v0.3, false since. Found by
+> reading the code rather than the README. If a later cycle is tempted to trust the
+> README's limits, this note is why it should not.
+
+
 **Text extraction.** `feather-pdf` now runs the page's content stream through
 hayro's interpreter with a collecting device, maps each glyph through its
 font's encoding (`Glyph::as_unicode`), and emits the same `TextLayer` the

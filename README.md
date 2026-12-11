@@ -124,9 +124,19 @@ into a byte-budgeted cache; the window only blits what is already there, so a
 already left behind instead of queueing them.
 
 Text is selectable where a pipeline can say where the words are — drag to select,
-`c` to copy. EPUB can; PDF cannot yet, because hayro hands back a page image and
-extracting positioned words from it is the next piece of work. A viewer that
-pretends to select in a PDF it cannot read would be worse than one that does not.
+`c` to copy. **That includes PDF.** hayro hands back a page image for rendering, but
+`feather-pdf` also runs the same page through hayro's interpreter with a collecting
+device, maps each glyph through its font encoding (`Glyph::as_unicode`) and emits the
+same `TextLayer` the reflowable pipelines produce — so selection, copy and search all
+work without anything above `feather-pdf` knowing the difference. `feather text
+paper.pdf` prints the page text headlessly; `feather find paper.pdf word` searches it.
+
+This paragraph used to say the opposite ("PDF cannot yet, because hayro hands back a
+page image"). That was true before v0.3 and has been false since — `ROADMAP.md` has
+recorded "v0.3 — selectable PDFs — done" the whole time, so the two files contradicted
+each other. A viewer that pretends to select in a PDF it cannot read would be worse
+than one that does not; a README that pretends it cannot is worse than one that says
+what it does.
 
 The tab strip is the only permanent chrome: one chip per document, the active
 one lit, a pin marked with `*`. Labels are drawn with the system's own sans
